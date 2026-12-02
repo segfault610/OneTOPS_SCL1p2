@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Native yosys(+slang) synthesis of accel_top onto the SCL std cells -> syn/accel_net.v (+ syn/stat_accel.txt).
+# Kogge-Stone carry trees instead of ripple adders (the accumulate and column-sum adders set the 40 ns timing at ss).
 # Usage: scripts/syn_accel.sh [N] [DW]      (generated files in syn/ are PDK-derived: gitignored)
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"; mkdir -p syn
@@ -22,7 +23,16 @@ t, n = re.subn(r"((?:rise|fall)_transition)\(tran\)\s*\{\s*\n\s*index_1\(([^)]*)
 open(f, "w").write(t); print("tran tables made 2-D:", n, file=sys.stderr)
 PY
 yosys -m slang -q -p "read_slang --top accel_top -G N=$N -G DW=$DW rtl/accel/accel_top.sv third_party/tiny-tpu/rtl/pe.sv third_party/tiny-tpu/rtl/systolic_array.sv
-synth -top accel_top -flatten
+hierarchy -top accel_top
+proc
+flatten
+setattr -set keep 1 accel_top/*.u_ld.* accel_top/*.u_en.*   # accel_ff copies (rnd/sig control flags, one per byte): opt_merge would fold them into one
+synth -top accel_top -run :fine
+opt -fast -full
+memory_map
+opt -full
+techmap -map +/techmap.v -map +/choices/kogge-stone.v
+synth -top accel_top -run fine:
 dfflegalize -cell \$_DFF_PN0_ 01 -cell \$_DFF_P_ 01
 dfflibmap -liberty syn/scl_tt_clean.lib
 abc -liberty syn/scl_tt_clean.lib -dont_use MX2101 -dont_use MX201B -dont_use TBUF01 -dont_use MX4122   # off-grid widths (4.2 um site) / no metal2 pin access (MX4122 D3)

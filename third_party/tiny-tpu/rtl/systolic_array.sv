@@ -35,7 +35,8 @@
 module systolic_array #(
     parameter int N      = 4,   // array dimension (N×N PEs)
     parameter int DATA_W = 8,   // signed activation / weight width (bits)
-    parameter int ACC_W  = 32   // signed accumulator width (bits)
+    parameter int ACC_W  = 32,  // signed accumulator width (bits)
+    parameter bit PIPE_MUL = 0  // OneTOPS-SCL addition: passed to pe (registered product, one more cycle of latency)
 ) (
     input  logic clk,
     input  logic rst_n,
@@ -106,7 +107,8 @@ module systolic_array #(
 
             pe #(
                 .DATA_W(DATA_W),
-                .ACC_W (ACC_W)
+                .ACC_W (ACC_W),
+                .PIPE_MUL(PIPE_MUL)
             ) u_pe (
                 .clk        (clk),
                 .rst_n      (rst_n),

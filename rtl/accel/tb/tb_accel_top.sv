@@ -1,7 +1,7 @@
 // Self-checking testbench: independent behavioural model of the same xorshift-driven C = A x B stream.
 `timescale 1ns/1ps
 module tb_accel_top;
-    localparam int N = 2, L = 32, OFS = 2;
+    localparam int N = 2, L = 32, OFS = 5;   // 5: accel_top registers activations and the column sum, PEs register the product
     localparam logic [31:0] SEED = 32'hC0FFEE01;
     logic clk = 0, rst_n = 0, start = 0; wire busy, done, pass; wire [7:0] sb; wire [15:0] rc;
     logic [1:0] sel = 0;
@@ -39,7 +39,7 @@ module tb_accel_top;
     initial begin
         gold = model();
         repeat (4) @(posedge clk); rst_n = 1;
-        @(posedge clk); start = 1; @(posedge clk); start = 0;
+        @(posedge clk); start <= 1; @(posedge clk); start <= 0;   // nonblocking: no race with the DUT flops sampling start
         wait (done); @(posedge clk);
         for (int k = 0; k < 4; k++) begin sel = k[1:0]; #1; if (sb !== gold[8*k +: 8]) begin errors++; $display("sig byte %0d: %h != %h", k, sb, gold[8*k +: 8]); end end
         $display("GOLD=%h  (put in accel_top GOLD)", gold);
