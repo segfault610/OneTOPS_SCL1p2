@@ -7,6 +7,20 @@ N=${1:-2}; DW=${2:-8}
 LIB=$(ls pdk_kit/digital/my_dtech/*/open_source_scl_c1d/open_pdks/sclc1d/libs.ref/digital_c1d/lib/nldm_tt_27_1p5.lib)
 # yosys' liberty reader needs next_state/clocked_on/clear/preset strings without padding spaces
 sed -E "/(next_state|clocked_on|clear|preset) :/ s/\"[[:space:]]*([A-Za-z]+'?)[[:space:]]*\"/\"\1\"/" "$LIB" > syn/scl_tt_clean.lib
+# ABC in yosys >= 0.71 rejects the 1-D load-only 'tran' transition tables ("Template cannot be found"): rewrite each as
+# an equivalent 2-D table (same row at two input slews, so transition stays independent of input slew)
+python3 - syn/scl_tt_clean.lib <<'PY'
+import re, sys
+f = sys.argv[1]; t = open(f).read()
+t = t.replace("  lu_table_template(tran) {", "  lu_table_template(tran2d) {\n    variable_1 : input_net_transition ;\n"
+              "    variable_2 : total_output_net_capacitance ;\n    index_1(\"0.1, 3\");\n    index_2(\"0.124, 0.248, 0.372, 0.496, 0.62, 1.364, 1.488, 1.612, 1.736, 1.86\");\n  }\n\n  lu_table_template(tran) {", 1)
+def two_d(m):
+    vals = re.sub(r"\\\s*\n\s*", "", m.group(3)).strip()
+    return f'{m.group(1)}(tran2d) {{\n{m.group(4)}index_1("0.1, 3");\n{m.group(4)}index_2({m.group(2)});\n{m.group(4)}values({vals}, {vals});'
+t, n = re.subn(r"((?:rise|fall)_transition)\(tran\)\s*\{\s*\n\s*index_1\(([^)]*)\);\s*values\(((?:[^)]|\\\n)*)\);(?=\s*\n(\s*)\})",
+               lambda m: two_d(m), t)
+open(f, "w").write(t); print("tran tables made 2-D:", n, file=sys.stderr)
+PY
 yosys -m slang -q -p "read_slang --top accel_top -G N=$N -G DW=$DW rtl/accel/accel_top.sv third_party/tiny-tpu/rtl/pe.sv third_party/tiny-tpu/rtl/systolic_array.sv
 synth -top accel_top -flatten
 dfflegalize -cell \$_DFF_PN0_ 01 -cell \$_DFF_P_ 01
