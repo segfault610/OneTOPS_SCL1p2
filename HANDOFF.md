@@ -37,6 +37,9 @@ scripts/run_pnr.sh            # floorplan -> PDN -> place -> CTS -> fill -> rout
 klayout -b -r scripts/def2gds.py                       # -> pnr/out/accel_top.gds
 klayout -b -r scripts/fix_pin_vias.py -rd out=pnr/out/accel_top_fixed.gds   # drop redundant router vias on pin pads
 scripts/drc.sh pnr/out/accel_top_fixed.gds accel_top pnr/out/drc_fixed.lyrdb
+scripts/lvs.sh pnr/out/accel_top_fixed.gds            # vendor LVS against the post-route netlist (in the container)
+openroad -exit -no_splash /work/pnr/signoff.tcl > pnr/out/signoff.txt   # RC extraction, STA, power, IR drop, EM (in the container)
+scripts/sim_gl.sh                                      # zero-delay gate-level sim of the routed netlist (host)
 ```
 
 - Partial run: `STAGE=fp|place|cts scripts/run_pnr.sh`. Other variables: `DIE` (um, default 4200), `CLK_NS` (default 40).
@@ -55,6 +58,13 @@ scripts/drc.sh pnr/out/accel_top_fixed.gds accel_top pnr/out/drc_fixed.lyrdb
 | `tb_accel_top`, `tb_dvs_ctrl` (RTL, Icarus) | Both PASS on 2026-11-25 |
 | Synthesis | Re-run 2026-12-02 on yosys 0.71: 2735 cells, area 6913.87 (netlist differs from v5) |
 | Place and route (v6) | Router: 0 violations, 0 pin-access errors, about 25% utilisation |
+| KLayout LVS (v6) | **Match** on `accel_top_fixed.gds` and `accel_top.gds`: 3012 nets, 2788 cells, 34 pins |
+| Gate-level sim (routed netlist, zero delay) | PASS, signature `8a667f12` as RTL |
+| STA at 40 ns, OpenRCX parasitics | **Fails setup**: ss -3.78 ns, tt -0.54 ns, ff +8.16 ns. Hold met (min +1.26 ns). fmax about 22.8 MHz at ss |
+| Slew / fanout / cap (ss) | **1493 max-slew, 735 max-fanout, 14 max-cap violations**. Flow has no `repair_design` step |
+| Power (tt, 5 V, input activity 0.2) | 0.66 W estimate (activity propagated by OpenSTA, no VCD) |
+| Power grid | VDD/VSS fully connected; worst IR drop 0.18 V (3.5 %) at 5 V; worst EM 55 % of the 0.6 mA/um metal1 limit |
+| Antenna | **Not checkable**: the PDK has no antenna rules (LEF, DRC deck and reference document) |
 | KLayout DRC (v6) | **0 violations** on `accel_top_fixed.gds` (`pnr/out/drc_fixed.lyrdb`); 6 before `fix_pin_vias.py` |
 | `scripts/build_lef.sh` | Reproduces the v6 LEF files byte for byte |
 | Analog | Logs exist for bias_mirror, vset_gen, rdac4, ldo_core dc/ac/tran (not re-run or reviewed for this log) |
@@ -82,8 +92,18 @@ Every remaining violation was a router-placed via1 over a `PIN_FALLBACK` cell, n
 - **10.1.1 at ADNR01 B**: the GDS pad is 0.2 um taller than the LEF pin. `lef_obs.py` now adds GDS metal2 missing from
   the LEF as OBS (15 cells), as it already did for metal1.
 
-`fix_pin_vias.py` edits the routed layout outside the router. No LVS has been run, so check connectivity with LVS
-before trusting the fixed GDS.
+`fix_pin_vias.py` edits the routed layout outside the router; LVS (below) confirms it broke no connection.
+
+### LVS
+
+`scripts/lvs.sh` writes the post-route netlist from `route.odb`, turns it into SPICE with `scripts/v2spice.py` and runs
+the vendor deck `lvs_os_scl_c1d.lvs`.
+- The vendor cell CDL declares `ORND01` with only `OUT1 VSS VDD` (inputs A, B, C missing). `v2spice.py` writes a
+  patched copy (`pnr/out/cells_patched.cdl`); without it ORND01 fails and the top cell is skipped.
+  VDDCON/VSSCON also miss their tie pin in the CDL, but this design does not use them.
+- Clock-tree cells are added after `global_connect`, so the netlist has no VDD/VSS on them; `v2spice.py` ties them
+  to the global VDD/VSS (106 pins). The CTS dummy load `clkload0` has a floating output.
+- Deleting one routing via makes LVS fail on that net, so the check does see broken connections.
 
 ## Why the flow looks like this
 
@@ -100,15 +120,20 @@ before trusting the fixed GDS.
 
 ## Next steps
 
-1. Run LVS on `accel_top_fixed.gds`, which also checks the vias `fix_pin_vias.py` removed.
-2. Port the rest of the flow to the new tools if needed (yosys 0.71 needed the `tran` table rewrite in `syn_accel.sh`).
+1. Fix slew/fanout and setup timing: add `repair_design` after placement and `repair_timing` after CTS in
+   `pnr/flow.tcl`. The library has buffers (CDRI01/CDRI02) and stronger inverters (INVR02-06); synthesis only used
+   drive strength 1 and nothing re-buffers high-fanout nets (`arr_rst_n` 117 pins, `rst_n` 103 pins: slew about 43 ns
+   against a 2.5 ns limit). Then rerun P&R, `fix_pin_vias.py`, DRC, LVS and sign-off.
+2. Pick the clock target for the real supply. The libraries are characterised at 5.0 V (tt), 4.5 V (ss), 5.5 V (ff)
+   despite their file names; the LDO gives 3.90-4.20 V, below even ss, so the STA here is optimistic.
+3. Ask SCL for antenna rules, and report the ORND01 CDL header bug.
+4. Run `global_connect` again after CTS in `flow.tcl` (CTS cells have no VDD/VSS in the database; `signoff.tcl` and
+   `v2spice.py` work around it).
 
 ## Not done or not checked
 
-- LVS, antenna checks, gate-level simulation of the netlist or layout.
-- Timing: the flow sets constraints but writes no timing report. The library is characterised at a higher voltage than
-  the LDO supplies (see `docs/model_notes.txt`), so its timing is optimistic.
-- Power grid connectivity. The flow deletes every other cell row, so check that every rail is connected.
+- Timed gate-level simulation: Icarus 14 does not apply the SDF to the SCL cell models, so STA is the only timing check.
+- Antenna checks (no rules in the PDK).
 - Analog testbenches with no log in `results/`: `tb_ams_dvs_ctrl`, `tb_chip_workload`, `tb_ldo_top_dvs`.
 - Load-transient under/overshoot in `results/tb_ldo_core_tran.log` is large (hundreds of mV). Compare with your spec.
 - `scripts/run_corners.sh` is left over from the sky130 version (sky130 corner names, 1.8 V supply). Port it before use.
